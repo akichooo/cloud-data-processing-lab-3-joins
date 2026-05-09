@@ -1,0 +1,52 @@
+stages:
+  - build
+  - test
+
+build:
+  stage: build
+  script:
+    - cmake -B build -DCMAKE_BUILD_TYPE=Release
+    - cmake --build build -j$(nproc)
+  artifacts:
+    paths:
+      - build/coordinator
+      - build/worker
+      - build/test_protocol
+      - build/test_storage
+      - build/test_metadata
+    expire_in: 1 hour
+
+check_report:
+  stage: build
+  script:
+    - bash -c '[ -f report.txt ] || [ -f report.md ] || [ -f report.pdf ]'
+
+test_unit:
+  stage: test
+  needs:
+    - build
+  script:
+    - ./build/test_protocol
+    - ./build/test_storage
+    - ./build/test_metadata
+
+test_join_correctness:
+  stage: test
+  needs:
+    - build
+  script:
+    - timeout 300 ./tests/test_join_correctness.sh
+
+test_shard_consistency:
+  stage: test
+  needs:
+    - build
+  script:
+    - timeout 240 ./tests/test_shard_consistency.sh
+
+test_broadcast_vs_shuffle:
+  stage: test
+  needs:
+    - build
+  script:
+    - timeout 240 ./tests/test_broadcast_vs_shuffle.sh

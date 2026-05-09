@@ -1,0 +1,81 @@
+# Lab 3: peer (shared-nothing, TCP) shuffle, broadcast metadata.
+# Each worker exposes its shuffle server on port 9090; the coordinator
+# distributes the peer table at ASSIGN_PARTITION time.
+
+services:
+  coordinator:
+    build: .
+    entrypoint: ["/app/coordinator"]
+    command:
+      - "--port"
+      - "8080"
+      - "--workers"
+      - "2"
+      - "--shards"
+      - "8"
+      - "--top-k"
+      - "25"
+      - "--query"
+      - "top_pu_borough_trips"
+      - "--filelist"
+      - "https://db.in.tum.de/teaching/ss26/cbdp-lab/data/filelist_test.csv"
+      - "--right"
+      - "/app/data/taxi_zone_lookup.csv"
+    ports:
+      - "8080:8080"
+    networks:
+      - lab3
+
+  worker-alpha:
+    build: .
+    entrypoint: ["/app/worker"]
+    command:
+      - "--host"
+      - "coordinator"
+      - "--port"
+      - "8080"
+      - "--id"
+      - "worker-alpha"
+      - "--shuffle-mode"
+      - "peer"
+      - "--peer-host"
+      - "worker-alpha"
+      - "--peer-port"
+      - "9090"
+      - "--join-strategy"
+      - "broadcast"
+      - "--right"
+      - "/app/data/taxi_zone_lookup.csv"
+    depends_on:
+      - coordinator
+    networks:
+      - lab3
+
+  worker-beta:
+    build: .
+    entrypoint: ["/app/worker"]
+    command:
+      - "--host"
+      - "coordinator"
+      - "--port"
+      - "8080"
+      - "--id"
+      - "worker-beta"
+      - "--shuffle-mode"
+      - "peer"
+      - "--peer-host"
+      - "worker-beta"
+      - "--peer-port"
+      - "9090"
+      - "--join-strategy"
+      - "broadcast"
+      - "--right"
+      - "/app/data/taxi_zone_lookup.csv"
+    depends_on:
+      - coordinator
+    networks:
+      - lab3
+
+networks:
+  lab3:
+    driver: bridge
