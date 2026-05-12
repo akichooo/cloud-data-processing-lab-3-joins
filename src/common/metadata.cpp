@@ -145,12 +145,10 @@ load_corridor_counts_from_filelist(const std::string& filelist_url) {
 
 std::string project_agg_key(const ZoneInfo& info,
                             const std::string& query_kind) {
-    if (query_kind == "top_pu_borough_trips")  return info.borough;
-    if (query_kind == "top_do_zone_fare")      return info.zone;
-    if (query_kind == "top_service_zone_night") return info.service_zone;
-    // top_borough_pairs is built by the worker from PU and DO ZoneInfo
-    // separately; this helper isn't called for that query. Default to
-    // `borough` so misuse still produces a printable value.
+    if (query_kind == "top_pu_borough_trips") return info.borough;
+    if (query_kind == "top_do_zone_fare")     return info.zone;
+    // Default for unrecognized query_kind: produce a printable value
+    // rather than crashing.
     return info.borough;
 }
 

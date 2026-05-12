@@ -35,11 +35,10 @@ void test_load_basic() {
 void test_project_agg_key() {
     ZoneInfo info{"Manhattan", "Times Sq/Theatre District", "Yellow Zone"};
 
-    assert(project_agg_key(info, "top_pu_borough_trips")    == "Manhattan");
-    assert(project_agg_key(info, "top_do_zone_fare")         == "Times Sq/Theatre District");
-    assert(project_agg_key(info, "top_service_zone_night")   == "Yellow Zone");
+    assert(project_agg_key(info, "top_pu_borough_trips") == "Manhattan");
+    assert(project_agg_key(info, "top_do_zone_fare")     == "Times Sq/Theatre District");
     // Unknown query falls back to borough.
-    assert(project_agg_key(info, "unknown_query")            == "Manhattan");
+    assert(project_agg_key(info, "unknown_query")        == "Manhattan");
 
     std::cout << "PASS: test_project_agg_key\n";
 }

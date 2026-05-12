@@ -44,8 +44,6 @@ services:
       - "9090"
       - "--join-strategy"
       - "broadcast"
-      - "--right"
-      - "/app/data/taxi_zone_lookup.csv"
     depends_on:
       - coordinator
     networks:
@@ -69,8 +67,6 @@ services:
       - "9090"
       - "--join-strategy"
       - "broadcast"
-      - "--right"
-      - "/app/data/taxi_zone_lookup.csv"
     depends_on:
       - coordinator
     networks:

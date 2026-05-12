@@ -1,16 +1,17 @@
 #!/bin/bash
-# End-to-end correctness across the 4 query variants. For each query:
-#   * runs coordinator + 2 local-mode workers against filelist_test.csv,
+# End-to-end correctness across the 4 query variants × 2 join strategies.
+# For each (query, strategy) combination:
+#   * runs coordinator + 2 peer-mode workers against filelist_test.csv,
 #   * extracts the ranked top-K from the coordinator log,
 #   * checks the result is non-empty, descending by value, has a positive
-#     top-1 value, and matches the cardinality bound for the query (e.g.
-#     borough queries return at most 7 rows).
+#     top-1 value, and matches the cardinality bound for the query.
 #
-# This test exercises all 6 student TODOs: assign_log_partitions,
-# assign_join_shards, merge_global_topk on the coordinator side, plus the
-# load_zone_table / partition_phase / join_and_aggregate_shard chain on the
-# worker side. With any TODO unimplemented the script fails on the empty-
-# output guard.
+# Exercises all 6 student TODOs:
+#   * broadcast runs hit TODOs 1 (assign_log_partitions), 2 (assign_join_shards
+#     is unused but called), 3 (merge_global_topk), 6 (broadcast_join_pass).
+#   * shuffle runs additionally hit TODOs 4 (partition_phase) and 5
+#     (join_and_aggregate_shard). With any TODO unimplemented in its path,
+#     the script fails on the empty-output guard.
 
 set -euo pipefail
 
@@ -45,7 +46,9 @@ trap 'rm -rf "$TMPDIR"' EXIT
 # Extract "<agg_key>|<value>" lines from a coordinator log.
 extract_ranked() {
     # The coordinator prints "<rank>. <agg_key>  —  <value>[ ($X.YY)]"
-    grep -E "^[0-9]+\." "$1" \
+    # `|| true` so an empty coord log (TODOs unimplemented → coord exits 1
+    # before printing the ranked block) doesn't trip `set -e + pipefail`.
+    { grep -E "^[0-9]+\." "$1" || true; } \
         | sed -E 's/^[0-9]+\. (.*)  —  ([0-9]+).*/\1|\2/'
 }
 
@@ -55,24 +58,29 @@ run_query() {
     local port=$3
     local upper_bound=$4   # max plausible row count in the answer (cardinality)
     local right=$5         # right-side path: zone CSV (Q1/Q2) or right filelist (Q3/Q4)
+    local strategy=$6      # broadcast | shuffle
     mkdir -p "$outdir"
-    local shuffle="$outdir/shuffle"
-    mkdir -p "$shuffle"
+    local sd1="$outdir/sh1" sd2="$outdir/sh2"
+    mkdir -p "$sd1" "$sd2"
+    local pp1=$((port + 1000)) pp2=$((port + 1001))
 
-    echo ">>> Query: $query"
+    echo ">>> Query: $query ($strategy)"
     "$COORDINATOR" --port "$port" --workers 2 --shards "$SHARDS" --top-k "$TOP_K" \
         --query "$query" --filelist "$FILELIST" --right "$right" \
+        --join-strategy "$strategy" \
         > "$outdir/coord.log" 2>&1 &
     local coord=$!
 
     sleep 0.5
     "$WORKER" --host localhost --port "$port" --id worker-1 \
-        --shuffle-mode local --shuffle-dir "$shuffle" \
-        --join-strategy broadcast \
+        --shuffle-mode peer --shuffle-dir "$sd1" \
+        --peer-host localhost --peer-port "$pp1" \
+        --join-strategy "$strategy" \
         > "$outdir/w1.log" 2>&1 &
     "$WORKER" --host localhost --port "$port" --id worker-2 \
-        --shuffle-mode local --shuffle-dir "$shuffle" \
-        --join-strategy broadcast \
+        --shuffle-mode peer --shuffle-dir "$sd2" \
+        --peer-host localhost --peer-port "$pp2" \
+        --join-strategy "$strategy" \
         > "$outdir/w2.log" 2>&1 &
 
     if ! wait "$coord"; then
@@ -122,23 +130,26 @@ run_query() {
 # 265-row Taxi Zone Lookup; Q3/Q4 join HVFHS against the green/yellow
 # corridor-day aggregates so the cardinality is "however many distinct
 # (PU,DO,day) buckets exist in the input slice" — bounded by TOP_K.
-run_query top_pu_borough_trips    "$TMPDIR/q1"    $((BASE_PORT + 0))   8 "$METADATA"
-run_query top_do_zone_fare        "$TMPDIR/q2"    $((BASE_PORT + 1)) 280 "$METADATA"
-run_query top_service_zone_night  "$TMPDIR/qsn"   $((BASE_PORT + 2))   6 "$METADATA"
-run_query top_borough_pairs       "$TMPDIR/qbp"   $((BASE_PORT + 3))  60 "$METADATA"
+# Run each query under BOTH strategies. Each call uses a unique port range
+# so workers don't collide.
+port=$BASE_PORT
+for strategy in broadcast shuffle; do
+    run_query top_pu_borough_trips "$TMPDIR/q1_$strategy" "$port"   8 "$METADATA" "$strategy"; port=$((port + 4))
+    run_query top_do_zone_fare     "$TMPDIR/q2_$strategy" "$port" 280 "$METADATA" "$strategy"; port=$((port + 4))
 
-# Q3/Q4 require a right-side filelist URL. Skip if the env var isn't set
-# (e.g., during a CI smoke run that doesn't have green/yellow CSV staged).
-if [[ -n "$GREEN_FILELIST" ]]; then
-    run_query top_corridor_days_vs_green   "$TMPDIR/q3" $((BASE_PORT + 4)) "$TOP_K" "$GREEN_FILELIST"
-else
-    echo "    SKIP [top_corridor_days_vs_green]: GREEN_FILELIST env var not set"
-fi
-if [[ -n "$YELLOW_FILELIST" ]]; then
-    run_query top_corridor_days_vs_yellow  "$TMPDIR/q4" $((BASE_PORT + 5)) "$TOP_K" "$YELLOW_FILELIST"
-else
-    echo "    SKIP [top_corridor_days_vs_yellow]: YELLOW_FILELIST env var not set"
-fi
+    if [[ -n "$GREEN_FILELIST" ]]; then
+        run_query top_corridor_days_vs_green  "$TMPDIR/q3_$strategy" "$port" "$TOP_K" "$GREEN_FILELIST" "$strategy"
+        port=$((port + 4))
+    else
+        echo "    SKIP [top_corridor_days_vs_green/$strategy]: GREEN_FILELIST env var not set"
+    fi
+    if [[ -n "$YELLOW_FILELIST" ]]; then
+        run_query top_corridor_days_vs_yellow "$TMPDIR/q4_$strategy" "$port" "$TOP_K" "$YELLOW_FILELIST" "$strategy"
+        port=$((port + 4))
+    else
+        echo "    SKIP [top_corridor_days_vs_yellow/$strategy]: YELLOW_FILELIST env var not set"
+    fi
+done
 
 echo ""
 echo "Join-correctness test passed."

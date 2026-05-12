@@ -27,7 +27,10 @@ TMPDIR=$(mktemp -d)
 trap 'rm -rf "$TMPDIR"' EXIT
 
 extract_ranked() {
-    grep -E "^[0-9]+\." "$1" \
+    # `|| true` so an empty coord log (TODOs unimplemented → coord exits 1
+    # before printing the ranked block) doesn't trip `set -e + pipefail`.
+    # The downstream empty-output guard reports the failure cleanly.
+    { grep -E "^[0-9]+\." "$1" || true; } \
         | sed -E 's/^[0-9]+\. (.*)  —  ([0-9]+).*/\1|\2/'
 }
 
@@ -40,21 +43,31 @@ run_pipeline() {
     local shuffle="$outdir/shuffle"
     mkdir -p "$shuffle"
 
+    # Use shuffle strategy so the shard-count variable actually matters
+    # to how data flows; peer mode so we exercise the deliverable's
+    # shared-nothing shuffle backend.
     "$COORDINATOR" --port "$port" --workers "$workers" \
         --shards "$shards" --top-k "$TOP_K" \
         --query "$QUERY" --filelist "$FILELIST" --right "$METADATA" \
+        --join-strategy shuffle \
         > "$outdir/coord.log" 2>&1 &
     local coord=$!
 
     sleep 0.5
     for ((i=1; i<=workers; i++)); do
+        local sd="$outdir/sh$i"
+        mkdir -p "$sd"
         "$WORKER" --host localhost --port "$port" --id "worker-$i" \
-            --shuffle-mode local --shuffle-dir "$shuffle" \
-            --join-strategy broadcast \
+            --shuffle-mode peer --shuffle-dir "$sd" \
+            --peer-host localhost --peer-port $((port + 1000 + i)) \
+            --join-strategy shuffle \
             > "$outdir/w$i.log" 2>&1 &
     done
 
-    wait "$coord"
+    # Don't let `set -e` short-circuit on a non-zero coord exit — we want
+    # the empty-output guard below to print the "TODO unimplemented?"
+    # diagnostic instead of aborting silently.
+    wait "$coord" || true
     extract_ranked "$outdir/coord.log" > "$outdir/ranked.txt"
 }
 

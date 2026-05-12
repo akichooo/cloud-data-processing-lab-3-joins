@@ -24,19 +24,32 @@ Left side is the usual HVFHS trip logs, where you can also vary the size: `filel
 |---|--------------------------------------|-------------------------------|------------------:|--------------------|
 | 1 | Top PU boroughs by HVFHS pickup count | `taxi_zone_lookup.csv` (265 rows)        | ~16 KB  | `LocationID, Borough, Zone, service_zone` |
 | 2 | Top DO zones by HVFHS dropoff fare    | `taxi_zone_lookup.csv` (265 rows)        | ~16 KB  | `LocationID, Borough, Zone, service_zone` |
-| 3 | Top corridor-days by HVFHS demand premium over green cabs | `green_csv/` (20 partitions, 6 yrs)      | ~200 MB | `pickup_datetime, PULocationID, DOLocationID, fare_amount, trip_distance` |
-| 4 | Top corridor-days by HVFHS fare premium over yellow cabs  | `yellow_csv/` (803 partitions, 6 yrs)    | ~7.9 GB | `pickup_datetime, PULocationID, DOLocationID, fare_amount, trip_distance` |
+| 3 | Top `(PU, DO, MM-DD)` buckets by HVFHS trip count, **filtered to buckets where green cabs also operated** | `green_csv/` (20 partitions, 6 yrs)      | ~200 MB | `pickup_datetime, PULocationID, DOLocationID` (fare/distance present but unused) |
+| 4 | Top `(PU, DO, MM-DD)` buckets by HVFHS trip count, **filtered to buckets where yellow cabs also operated** | `yellow_csv/` (803 partitions, 6 yrs)    | ~7.9 GB | `pickup_datetime, PULocationID, DOLocationID` (fare/distance present but unused) |
 
 Q1, Q2 join on `LocationID` (the right side is a 265-row reference
-table). Q3, Q4 are big-on-medium / big-on-big joins on the
-composite key `(PULocationID, DOLocationID, MM-DD)` — corridor on
-calendar day-of-year — and compute combined statistics from both sides
-per bucket. 
+table). Q3, Q4 are big-on-medium / big-on-big joins on the composite
+key `(PULocationID, DOLocationID, MM-DD)` — **MM-DD is *month-day
+only, year dropped*** (`pickup_datetime` substring at offsets 5..10).
+A trip on 2024-01-04 and a trip on 2026-01-04 fall into the same
+bucket. This way any HVFHS slice joins with any right-side slice on
+calendar day-of-year.
+
+The join is an **inner join**: the right side defines which
+`(PU, DO, MM-DD)` buckets count, and the output value is the HVFHS
+trip count per bucket. The right-side row count itself doesn't go
+into the output — only its *presence* gates the bucket, but optionally, you can include it.
+
+> **Optional extension.** If you also want to emit the right-side count
+> alongside the HVFHS count (so the output is e.g. `JFK→Outside @ 01-04:
+> hvfhs=2975, yellow=47`), you'll need to widen `JoinResultMsg::top_k`
+> in `common/protocol.h` to carry two values per bucket instead of one,
+> and update `serialize` / `deserialize` accordingly. 
 
 For Q4 you can also scale the right
-side via `yellow_csv/filelist_{small,medium,large,full}.csv`
-(~700 MB → ~3 GB → ~10 GB → 7.9 GB full) to *see* the crossover
-move as you grow the data.
+side via `yellow_csv/filelist_{small,medium,large}.csv`
+(70 / 300 / 803 partitions ≈ 700 MB / 3 GB / 7.9 GB)
+to *see* the crossover move as you grow the data. 
 
 ## What's new vs. Lab 2
 
@@ -147,7 +160,12 @@ HVFHS=https://db.in.tum.de/teaching/ss26/cbdp-lab/data/filelist_test.csv
 ```
 
 The right-side table is held by the coordinator and broadcast to
-each worker over TCP — `--right` is a coordinator-only flag.
+each worker over TCP — `--right` is a coordinator-only flag. The
+workers still take `--peer-host` / `--peer-port` in broadcast mode
+because the same worker binary runs both strategies; the peer
+exchange server is brought up unconditionally even though
+broadcast doesn't shuffle. The two ports must still be unique per
+worker on the same host.
 
 For Q3/Q4 swap `--query` and the coordinator's `--right` (a
 *filelist URL*, not a single file). For shuffle swap

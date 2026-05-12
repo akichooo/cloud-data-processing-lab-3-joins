@@ -1,5 +1,9 @@
 # Lab 3: local (shared-volume) shuffle, broadcast metadata.
 # Peer variant: docker compose -f docker-compose.peer.yml up
+#
+# Note: this file uses two named worker services (alpha, beta) rather
+# than `deploy.replicas: 2`, because each worker needs a unique --id
+# for the coordinator's worker registry.
 
 services:
   coordinator:
@@ -25,7 +29,7 @@ services:
     networks:
       - lab3
 
-  worker:
+  worker-alpha:
     build: .
     entrypoint: ["/app/worker"]
     command:
@@ -33,22 +37,43 @@ services:
       - "coordinator"
       - "--port"
       - "8080"
+      - "--id"
+      - "worker-alpha"
       - "--shuffle-mode"
       - "local"
       - "--shuffle-dir"
       - "/shuffle"
       - "--join-strategy"
       - "broadcast"
-      - "--right"
-      - "/app/data/taxi_zone_lookup.csv"
     depends_on:
       - coordinator
     volumes:
       - shuffle-data:/shuffle
     networks:
       - lab3
-    deploy:
-      replicas: 2
+
+  worker-beta:
+    build: .
+    entrypoint: ["/app/worker"]
+    command:
+      - "--host"
+      - "coordinator"
+      - "--port"
+      - "8080"
+      - "--id"
+      - "worker-beta"
+      - "--shuffle-mode"
+      - "local"
+      - "--shuffle-dir"
+      - "/shuffle"
+      - "--join-strategy"
+      - "broadcast"
+    depends_on:
+      - coordinator
+    volumes:
+      - shuffle-data:/shuffle
+    networks:
+      - lab3
 
 volumes:
   shuffle-data:
