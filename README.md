@@ -11,7 +11,7 @@ skeleton you used in Lab 2.
 Then you'll measure them, derive a cost
 model, and write a heuristic that picks between them.
 
-The 4 query variants below give you a parameter space to validate
+The 5 query variants below give you a parameter space to validate
 your heuristic against.
 
 ## The 5 queries
@@ -181,7 +181,7 @@ the Lab 2 storage abstraction but not what we measure.
 
 ```bash
 ctest --test-dir build --output-on-failure   # unit tests
-./tests/test_join_correctness.sh             # all 4 queries pass
+./tests/test_join_correctness.sh             # all 5 queries pass
 ./tests/test_shard_consistency.sh            # output stable across (R, W) configs
 ./tests/test_broadcast_vs_shuffle.sh         # broadcast vs shuffle agree
 ```
@@ -189,7 +189,7 @@ ctest --test-dir build --output-on-failure   # unit tests
 ## Deliverables
 
 1. **Implementation.** All 6 TODOs filled. Both join strategies
-   (`broadcast`, `shuffle`) produce identical top-K on all 4 queries.
+   (`broadcast`, `shuffle`) produce identical top-K on all 5 queries.
    Use `--shuffle-mode peer` (shared nothing). CI green.
 
 2. **Cost model.** Derive expected runtime for each strategy in terms
