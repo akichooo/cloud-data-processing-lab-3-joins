@@ -14,18 +14,21 @@ model, and write a heuristic that picks between them.
 The 4 query variants below give you a parameter space to validate
 your heuristic against.
 
-## The 4 queries
+## The 5 queries
 
-The four queries span a deliberate **size gradient** on the join's right side: from a 16 KB reference table, through a medium-size trip table up to a multi-GB trip table.
+The queries span a deliberate **size gradient** on the join's right side: from a 16 KB reference table, through a medium-size trip table up to a multi-GB trip table.
 
 Left side is the usual HVFHS trip logs, where you can also vary the size: `filelist_tiny.csv` (4 partitions, ~40 MB), `filelist.csv` (~406 partitions, ~4 GB), `filelist_large.csv` (~1500, ~15 GB), `filelist_full.csv` (~4294, ~40 GB).
 
 | # | Query                                | Right-side relation           | Right size (full) | Right-side columns |
 |---|--------------------------------------|-------------------------------|------------------:|--------------------|
+| 0 | Top PU boroughs by *median* HVFHS pickup fare¹ | `taxi_zone_lookup.csv` (265 rows) | ~16 KB | `LocationID, Borough, Zone, service_zone` |
 | 1 | Top PU boroughs by HVFHS pickup count | `taxi_zone_lookup.csv` (265 rows)        | ~16 KB  | `LocationID, Borough, Zone, service_zone` |
 | 2 | Top DO zones by HVFHS dropoff fare    | `taxi_zone_lookup.csv` (265 rows)        | ~16 KB  | `LocationID, Borough, Zone, service_zone` |
 | 3 | Top `(PU, DO, MM-DD)` buckets by HVFHS trip count, **filtered to buckets where green cabs also operated** | `green_csv/` (20 partitions, 6 yrs)      | ~200 MB | `pickup_datetime, PULocationID, DOLocationID` (fare/distance present but unused) |
 | 4 | Top `(PU, DO, MM-DD)` buckets by HVFHS trip count, **filtered to buckets where yellow cabs also operated** | `yellow_csv/` (803 partitions, 6 yrs)    | ~7.9 GB | `pickup_datetime, PULocationID, DOLocationID` (fare/distance present but unused) |
+
+¹ Q0 (`--query top_pu_borough_by_median_fare`) is provided fully implemented — you don't write code for it. Run it under both strategies on `filelist_large.csv` and explain the result in your writeup (median is holistic — no combiner — so shuffle ships raw fares). Use `filelist_large` only; the no-combiner shuffle aborts past 30 M entries/worker.
 
 Q1, Q2 join on `LocationID` (the right side is a 265-row reference
 table). Q3, Q4 are big-on-medium / big-on-big joins on the composite

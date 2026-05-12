@@ -66,6 +66,40 @@ std::vector<std::pair<std::string, uint64_t>> merge_global_topk(
     return {};
 }
 
+// Q0 merge (top_pu_borough_by_median_fare) — provided. Median can't be
+// summed across partials; we group raw fares per borough and compute the
+// median directly. The function handles both shapes: shuffle workers
+// ship one (borough, median) per borough (already aggregated since
+// shuffle_key == agg_key); broadcast workers ship one (borough, fare)
+// per left-side row and the coord medians here.
+std::vector<std::pair<std::string, uint64_t>>
+merge_global_topk_median(const std::vector<JoinResultMsg>& results, int k) {
+    std::unordered_map<std::string, std::vector<uint64_t>> per_borough;
+    for (const auto& r : results)
+        for (const auto& [borough, fare] : r.top_k)
+            per_borough[borough].push_back(fare);
+
+    std::vector<std::pair<std::string, uint64_t>> sorted;
+    sorted.reserve(per_borough.size());
+    for (auto& [borough, fares] : per_borough) {
+        if (fares.empty()) continue;
+        if (fares.size() == 1) {
+            sorted.emplace_back(borough, fares[0]);  // shuffle path
+        } else {
+            size_t mid = fares.size() / 2;
+            std::nth_element(fares.begin(), fares.begin() + mid, fares.end());
+            sorted.emplace_back(borough, fares[mid]);  // broadcast path
+        }
+    }
+    std::sort(sorted.begin(), sorted.end(),
+              [](const auto& a, const auto& b) {
+                  if (a.second != b.second) return a.second > b.second;
+                  return a.first < b.first;
+              });
+    if (static_cast<int>(sorted.size()) > k) sorted.resize(k);
+    return sorted;
+}
+
 struct WorkerHandle {
     Connection conn;
     std::string worker_id;
@@ -348,7 +382,9 @@ int main(int argc, char* argv[]) {
     auto t2 = t1;
 
     // ========== PHASE 3: GLOBAL MERGE (re-aggregate by agg key) ==========
-    auto global_top = merge_global_topk(all_results, cfg.top_k);
+    auto global_top = (cfg.query_kind == "top_pu_borough_by_median_fare")
+        ? merge_global_topk_median(all_results, cfg.top_k)
+        : merge_global_topk(all_results, cfg.top_k);
 
     for (auto& w : workers)
         w.conn.send_message(serialize_simple(MessageType::SHUTDOWN));
@@ -358,7 +394,8 @@ int main(int argc, char* argv[]) {
     for (size_t i = 0; i < global_top.size(); ++i) {
         std::cout << (i + 1) << ". " << global_top[i].first
                   << "  —  " << global_top[i].second;
-        if (cfg.query_kind == "top_do_zone_fare") {
+        if (cfg.query_kind == "top_do_zone_fare" ||
+            cfg.query_kind == "top_pu_borough_by_median_fare") {
             // value is fare in cents; show dollars.
             std::cout << " ($" << (global_top[i].second / 100) << "."
                       << (global_top[i].second % 100 < 10 ? "0" : "")

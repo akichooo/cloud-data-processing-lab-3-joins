@@ -126,7 +126,76 @@ struct PartitionPhaseInputs {
     std::string worker_id;
 };
 
+// Q0 (top_pu_borough_by_median_fare) shuffle phase 1 — provided as a
+// reference measurement target. See README's "Optional bonus: Q0".
+// Don't modify; just observe how raw fares are shipped (each row gets
+// a unique map key so the per-shard map can't pre-aggregate).
+namespace {
+void partition_phase_q0(const PartitionPhaseInputs& in, Storage& storage) {
+    HashPartitioner partitioner;
+    std::vector<std::unordered_map<std::string, uint64_t>> left_shards(in.num_shards);
+    auto q0_zones = load_zone_table(in.right_path);
+    uint64_t q0_seq = 0;
+    static constexpr uint64_t Q0_MAX_ENTRIES_PER_WORKER = 30'000'000ULL;
+
+    std::string pu_field, fare_field;
+    for (const auto& url : in.left_urls) {
+        std::stringstream body;
+        try {
+            body = fetch_url(url);
+        } catch (const std::exception& e) {
+            std::cerr << "[worker] " << url << ": " << e.what() << "\n";
+            continue;
+        }
+        std::string line;
+        if (!std::getline(body, line)) continue;  // header
+        while (std::getline(body, line)) {
+            if (line.empty()) continue;
+            if (line.back() == '\r') line.pop_back();
+            if (!extract_field(line, 7, pu_field) ||
+                !extract_field(line, 11, fare_field)) continue;
+            int loc;
+            try { loc = std::stoi(pu_field); } catch (...) { continue; }
+            double fare = 0.0;
+            try { fare = std::stod(fare_field); } catch (...) { continue; }
+            if (fare < 0) continue;
+            auto it = q0_zones.find(loc);
+            if (it == q0_zones.end()) continue;
+            const std::string& borough = it->second.borough;
+            if (q0_seq >= Q0_MAX_ENTRIES_PER_WORKER) {
+                throw std::runtime_error(
+                    "Q0 shuffle: per-worker entry count exceeded " +
+                    std::to_string(Q0_MAX_ENTRIES_PER_WORKER) +
+                    ". Q0's no-combiner partition phase is memory-heavy; "
+                    "use --filelist filelist_large.csv or smaller, or run "
+                    "--join-strategy broadcast.");
+            }
+            int s = partitioner.shard_of(borough, in.num_shards);
+            // Unique key per row defeats map aggregation — that's the
+            // whole point of Q0: no combiner allowed for holistic
+            // aggregates (median is exact, not approximated).
+            std::string k;
+            k.reserve(borough.size() + 1 + in.worker_id.size() + 24);
+            k.append(borough);
+            k.push_back('\x01');
+            k.append(in.worker_id);
+            k.push_back('_');
+            k.append(std::to_string(q0_seq++));
+            left_shards[s][std::move(k)] = static_cast<uint64_t>(fare * 100.0 + 0.5);
+        }
+    }
+    for (int s = 0; s < in.num_shards; ++s)
+        if (!left_shards[s].empty())
+            storage.write_shard("left", s, in.worker_id, left_shards[s]);
+}
+}  // namespace
+
 void partition_phase(const PartitionPhaseInputs& in, Storage& storage) {
+    if (in.query_kind == "top_pu_borough_by_median_fare") {
+        partition_phase_q0(in, storage);
+        return;
+    }
+
     HashPartitioner partitioner;
     (void)partitioner; (void)storage;
 
@@ -141,6 +210,41 @@ void partition_phase(const PartitionPhaseInputs& in, Storage& storage) {
 // partials, BUILD right-side hash table for this shard, PROBE with
 // left, aggregate by agg key, top-K.
 
+// Q0 shuffle phase 2 — group raw fares by borough (parse the unique-key
+// prefix), compute exact median per borough via nth_element. Because
+// shuffle_key == agg_key for Q0, the per-shard median IS the global
+// median for that borough.
+namespace {
+JoinResultMsg join_and_aggregate_shard_q0(
+    int shard_id, Storage& storage, int top_k)
+{
+    auto left_partials = storage.read_shard("left", shard_id);
+    std::unordered_map<std::string, std::vector<uint64_t>> fares_by_borough;
+    for (auto& partial : left_partials) {
+        for (auto& [k, v] : partial) {
+            auto sep = k.find('\x01');
+            if (sep == std::string::npos) continue;
+            fares_by_borough[k.substr(0, sep)].push_back(v);
+        }
+    }
+    std::vector<std::pair<std::string, uint64_t>> sorted_q0;
+    sorted_q0.reserve(fares_by_borough.size());
+    for (auto& [borough, fares] : fares_by_borough) {
+        if (fares.empty()) continue;
+        size_t mid = fares.size() / 2;
+        std::nth_element(fares.begin(), fares.begin() + mid, fares.end());
+        sorted_q0.emplace_back(borough, fares[mid]);
+    }
+    std::sort(sorted_q0.begin(), sorted_q0.end(),
+              [](const auto& a, const auto& b) {
+                  if (a.second != b.second) return a.second > b.second;
+                  return a.first < b.first;
+              });
+    if (static_cast<int>(sorted_q0.size()) > top_k) sorted_q0.resize(top_k);
+    return JoinResultMsg{shard_id, std::move(sorted_q0)};
+}
+}  // namespace
+
 JoinResultMsg join_and_aggregate_shard(
     int shard_id,
     Storage& storage,
@@ -150,6 +254,9 @@ JoinResultMsg join_and_aggregate_shard(
     const std::string& query_kind,
     int top_k)
 {
+    if (query_kind == "top_pu_borough_by_median_fare") {
+        return join_and_aggregate_shard_q0(shard_id, storage, top_k);
+    }
     (void)storage; (void)broadcast_zones; (void)broadcast_corridor;
     (void)join_strategy; (void)query_kind; (void)top_k;
 
@@ -165,6 +272,55 @@ JoinResultMsg join_and_aggregate_shard(
 // left slice, probe against the in-memory right (zones for Q1/Q2,
 // corridor map for Q3/Q4), accumulate a per-worker agg map. 
 
+// Q0 broadcast pass — accumulate per-borough fare vectors locally,
+// flatten to one (borough, fare_cents) pair per row in JoinResultMsg.
+// Payload is O(left_rows) — that's the cost of shipping a holistic
+// aggregate without compaction. Coordinator merges by borough and
+// computes the global median.
+namespace {
+JoinResultMsg broadcast_join_pass_q0(
+    const std::vector<std::string>& left_urls,
+    const ZoneTable& broadcast_zones,
+    int worker_index)
+{
+    std::unordered_map<std::string, std::vector<uint64_t>> q0_fares;
+    std::string pu_field, fare_field;
+    for (const auto& url : left_urls) {
+        std::stringstream body;
+        try {
+            body = fetch_url(url);
+        } catch (const std::exception& e) {
+            std::cerr << "[worker] " << url << ": " << e.what() << "\n";
+            continue;
+        }
+        std::string line;
+        if (!std::getline(body, line)) continue;  // header
+        while (std::getline(body, line)) {
+            if (line.empty()) continue;
+            if (line.back() == '\r') line.pop_back();
+            if (!extract_field(line, 7, pu_field) ||
+                !extract_field(line, 11, fare_field)) continue;
+            int loc;
+            try { loc = std::stoi(pu_field); } catch (...) { continue; }
+            double fare = 0.0;
+            try { fare = std::stod(fare_field); } catch (...) { continue; }
+            if (fare < 0) continue;
+            auto it = broadcast_zones.find(loc);
+            if (it == broadcast_zones.end()) continue;
+            q0_fares[it->second.borough].push_back(
+                static_cast<uint64_t>(fare * 100.0 + 0.5));
+        }
+    }
+    size_t total = 0;
+    for (const auto& [_, v] : q0_fares) total += v.size();
+    std::vector<std::pair<std::string, uint64_t>> all_pairs;
+    all_pairs.reserve(total);
+    for (auto& [borough, fares] : q0_fares)
+        for (uint64_t f : fares) all_pairs.emplace_back(borough, f);
+    return JoinResultMsg{worker_index, std::move(all_pairs)};
+}
+}  // namespace
+
 JoinResultMsg broadcast_join_pass(
     const std::vector<std::string>& left_urls,
     const std::string& query_kind,
@@ -173,6 +329,9 @@ JoinResultMsg broadcast_join_pass(
     int top_k,
     int worker_index)
 {
+    if (query_kind == "top_pu_borough_by_median_fare") {
+        return broadcast_join_pass_q0(left_urls, broadcast_zones, worker_index);
+    }
     (void)left_urls; (void)query_kind;
     (void)broadcast_zones; (void)broadcast_corridor; (void)top_k;
 

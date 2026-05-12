@@ -44,8 +44,11 @@ std::unordered_map<std::string, uint64_t>
 load_corridor_counts_from_filelist(const std::string& filelist_url);
 
 // Project the aggregation key from a ZoneInfo for a given query.
-//   "top_pu_borough_trips"     -> info.borough
-//   "top_do_zone_fare"         -> info.zone
+//   "top_pu_borough_trips"           -> info.borough
+//   "top_do_zone_fare"               -> info.zone
+//   "top_pu_borough_by_median_fare"  -> info.borough  (Q0; provided as a
+//                                        reference measurement target —
+//                                        see README's "Optional bonus: Q0")
 //
 // The default for unrecognized query_kind is `info.borough`, so unknown
 // query strings still produce a sensible (if surprising) answer rather than

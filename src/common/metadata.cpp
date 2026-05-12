@@ -145,8 +145,9 @@ load_corridor_counts_from_filelist(const std::string& filelist_url) {
 
 std::string project_agg_key(const ZoneInfo& info,
                             const std::string& query_kind) {
-    if (query_kind == "top_pu_borough_trips") return info.borough;
-    if (query_kind == "top_do_zone_fare")     return info.zone;
+    if (query_kind == "top_pu_borough_trips")          return info.borough;
+    if (query_kind == "top_do_zone_fare")              return info.zone;
+    if (query_kind == "top_pu_borough_by_median_fare") return info.borough;
     // Default for unrecognized query_kind: produce a printable value
     // rather than crashing.
     return info.borough;
