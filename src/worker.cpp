@@ -204,6 +204,88 @@ void partition_phase(const PartitionPhaseInputs& in, Storage& storage) {
     // write under "left". If `in.join_strategy == "shuffle"`, also
     // partition the right side under "right" (use `in.right_path` for
     // Q1/Q2 zone CSV, `in.right_urls` for Q3/Q4 trip slice).
+    if (in.num_shards <= 0) return;
+
+    const bool corridor = is_corridor_query(in.query_kind);
+    const bool fare_query = in.query_kind == "top_do_zone_fare";
+    const int location_col = fare_query ? HVFHS_FMT.do_col : HVFHS_FMT.pu_col;
+
+    std::vector<std::unordered_map<std::string, uint64_t>> left_shards(in.num_shards);
+    std::string line, key, loc_field, fare_field;
+
+    for (const auto& url : in.left_urls) {
+        std::stringstream body;
+        try {
+            body = fetch_url(url);
+        } catch (const std::exception& e) {
+            std::cerr << "[worker] " << url << ": " << e.what() << "\n";
+            continue;
+        }
+        if (!std::getline(body, line)) continue;  // header
+        while (std::getline(body, line)) {
+            if (line.empty()) continue;
+            if (line.back() == '\r') line.pop_back();
+
+            uint64_t value = 1;
+            if (corridor) {
+                if (!extract_corridor_key(line, HVFHS_FMT, key)) continue;
+            } else {
+                if (!extract_field(line, location_col, loc_field)) continue;
+                int loc;
+                try { loc = std::stoi(loc_field); } catch (...) { continue; }
+                key = std::to_string(loc);
+
+                if (fare_query) {
+                    if (!extract_field(line, 11, fare_field)) continue;
+                    double fare = 0.0;
+                    try { fare = std::stod(fare_field); } catch (...) { continue; }
+                    if (fare < 0) continue;
+                    value = static_cast<uint64_t>(fare * 100.0 + 0.5);
+                }
+            }
+
+            int shard = partitioner.shard_of(key, in.num_shards);
+            left_shards[shard][key] += value;
+        }
+    }
+
+    for (int shard = 0; shard < in.num_shards; ++shard)
+        if (!left_shards[shard].empty())
+            storage.write_shard("left", shard, in.worker_id, left_shards[shard]);
+
+    if (in.join_strategy != "shuffle") return;
+
+    std::vector<std::unordered_map<std::string, uint64_t>> right_shards(in.num_shards);
+    if (corridor) {
+        for (const auto& url : in.right_urls) {
+            std::stringstream body;
+            try {
+                body = fetch_url(url);
+            } catch (const std::exception& e) {
+                std::cerr << "[worker] " << url << ": " << e.what() << "\n";
+                continue;
+            }
+            if (!std::getline(body, line)) continue;  // header
+            while (std::getline(body, line)) {
+                if (line.empty()) continue;
+                if (line.back() == '\r') line.pop_back();
+                if (!extract_corridor_key(line, TRIP_FMT, key)) continue;
+                int shard = partitioner.shard_of(key, in.num_shards);
+                ++right_shards[shard][key];
+            }
+        }
+    } else {
+        auto zones = load_zone_table(in.right_path);
+        for (const auto& [loc_id, _] : zones) {
+            key = std::to_string(loc_id);
+            int shard = partitioner.shard_of(key, in.num_shards);
+            right_shards[shard][key] = 1;
+        }
+    }
+
+    for (int shard = 0; shard < in.num_shards; ++shard)
+        if (!right_shards[shard].empty())
+            storage.write_shard("right", shard, in.worker_id, right_shards[shard]);
 }
 
 // JOIN phase (shuffle pipeline, one shard at a time): merge left
@@ -264,8 +346,48 @@ JoinResultMsg join_and_aggregate_shard(
     // Merge "left" partials, build right-side hash table for this shard,
     // probe with the merged left, aggregate by the agg key,
     // return the per-shard top-K.
+    std::unordered_map<std::string, uint64_t> left_counts;
+    for (auto& partial : storage.read_shard("left", shard_id))
+        for (auto& [key, value] : partial)
+            left_counts[key] += value;
 
-    return JoinResultMsg{shard_id, {}};
+    std::unordered_map<std::string, uint64_t> right_counts;
+    for (auto& partial : storage.read_shard("right", shard_id))
+        for (auto& [key, value] : partial)
+            right_counts[key] += value;
+
+    std::unordered_map<std::string, uint64_t> aggregate;
+    const bool corridor = is_corridor_query(query_kind);
+    if (corridor) {
+        for (const auto& [key, value] : left_counts) {
+            if (right_counts.find(key) == right_counts.end()) continue;
+            aggregate[key] += value;
+        }
+    } else {
+        for (const auto& [key, value] : left_counts) {
+            if (right_counts.find(key) == right_counts.end()) continue;
+            int loc;
+            try { loc = std::stoi(key); } catch (...) { continue; }
+            auto zone = broadcast_zones.find(loc);
+            if (zone == broadcast_zones.end()) continue;
+            aggregate[project_agg_key(zone->second, query_kind)] += value;
+        }
+    }
+
+    std::vector<std::pair<std::string, uint64_t>> sorted;
+    sorted.reserve(aggregate.size());
+    for (auto& [key, value] : aggregate)
+        sorted.emplace_back(std::move(key), value);
+
+    std::sort(sorted.begin(), sorted.end(),
+              [](const auto& a, const auto& b) {
+                  if (a.second != b.second) return a.second > b.second;
+                  return a.first < b.first;
+              });
+    if (corridor && top_k >= 0 && static_cast<int>(sorted.size()) > top_k)
+        sorted.resize(top_k);
+
+    return JoinResultMsg{shard_id, std::move(sorted)};
 }
 
 // BROADCAST pipeline: single-pass map-side join. Stream this worker's
@@ -338,8 +460,62 @@ JoinResultMsg broadcast_join_pass(
     // TODO 6: broadcast pipeline — single-pass map-side join.
     // Stream `left_urls` and probe each row against the in-memory right
     // (`broadcast_zones` for Q1/Q2, `broadcast_corridor` for Q3/Q4).
+    std::unordered_map<std::string, uint64_t> aggregate;
+    const bool corridor = is_corridor_query(query_kind);
+    const bool fare_query = query_kind == "top_do_zone_fare";
+    const int location_col = fare_query ? HVFHS_FMT.do_col : HVFHS_FMT.pu_col;
+    std::string line, key, loc_field, fare_field;
 
-    return JoinResultMsg{worker_index, {}};
+    for (const auto& url : left_urls) {
+        std::stringstream body;
+        try {
+            body = fetch_url(url);
+        } catch (const std::exception& e) {
+            std::cerr << "[worker] " << url << ": " << e.what() << "\n";
+            continue;
+        }
+        if (!std::getline(body, line)) continue;  // header
+        while (std::getline(body, line)) {
+            if (line.empty()) continue;
+            if (line.back() == '\r') line.pop_back();
+
+            if (corridor) {
+                if (!extract_corridor_key(line, HVFHS_FMT, key)) continue;
+                if (broadcast_corridor.find(key) == broadcast_corridor.end()) continue;
+                ++aggregate[key];
+                continue;
+            }
+
+            if (!extract_field(line, location_col, loc_field)) continue;
+            int loc;
+            try { loc = std::stoi(loc_field); } catch (...) { continue; }
+            auto zone = broadcast_zones.find(loc);
+            if (zone == broadcast_zones.end()) continue;
+
+            uint64_t value = 1;
+            if (fare_query) {
+                if (!extract_field(line, 11, fare_field)) continue;
+                double fare = 0.0;
+                try { fare = std::stod(fare_field); } catch (...) { continue; }
+                if (fare < 0) continue;
+                value = static_cast<uint64_t>(fare * 100.0 + 0.5);
+            }
+            aggregate[project_agg_key(zone->second, query_kind)] += value;
+        }
+    }
+
+    std::vector<std::pair<std::string, uint64_t>> sorted;
+    sorted.reserve(aggregate.size());
+    for (auto& [key, value] : aggregate)
+        sorted.emplace_back(std::move(key), value);
+
+    std::sort(sorted.begin(), sorted.end(),
+              [](const auto& a, const auto& b) {
+                  if (a.second != b.second) return a.second > b.second;
+                  return a.first < b.first;
+              });
+
+    return JoinResultMsg{worker_index, std::move(sorted)};
 }
 
 std::unique_ptr<Storage> make_storage(const Config& cfg) {

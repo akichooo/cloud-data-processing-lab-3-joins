@@ -49,21 +49,42 @@ Config parse_args(int argc, char* argv[]) {
 // TODO 1: split partition URLs evenly across workers (Lab 1/2 shape).
 std::vector<std::vector<std::string>> assign_log_partitions(
     const std::vector<std::string>& partitions, int num_workers) {
-    (void)partitions; (void)num_workers;
-    return {};
+    if (num_workers <= 0) return {};
+    std::vector<std::vector<std::string>> assignments(num_workers);
+    for (size_t i = 0; i < partitions.size(); ++i)
+        assignments[i % static_cast<size_t>(num_workers)].push_back(partitions[i]);
+    return assignments;
 }
 
 // TODO 2: split shard IDs [0, num_shards) across workers.
 std::vector<std::vector<int>> assign_join_shards(int num_shards, int num_workers) {
-    (void)num_shards; (void)num_workers;
-    return {};
+    if (num_workers <= 0) return {};
+    std::vector<std::vector<int>> assignments(num_workers);
+    for (int shard_id = 0; shard_id < num_shards; ++shard_id)
+        assignments[shard_id % num_workers].push_back(shard_id);
+    return assignments;
 }
 
 // TODO 3: sum per agg key across partials, then top-K (Lab 1's lesson).
 std::vector<std::pair<std::string, uint64_t>> merge_global_topk(
     const std::vector<JoinResultMsg>& shard_results, int k) {
-    (void)shard_results; (void)k;
-    return {};
+    std::unordered_map<std::string, uint64_t> totals;
+    for (const auto& result : shard_results)
+        for (const auto& [key, value] : result.top_k)
+            totals[key] += value;
+
+    std::vector<std::pair<std::string, uint64_t>> sorted;
+    sorted.reserve(totals.size());
+    for (auto& [key, value] : totals)
+        sorted.emplace_back(std::move(key), value);
+
+    std::sort(sorted.begin(), sorted.end(),
+              [](const auto& a, const auto& b) {
+                  if (a.second != b.second) return a.second > b.second;
+                  return a.first < b.first;
+              });
+    if (k >= 0 && static_cast<int>(sorted.size()) > k) sorted.resize(k);
+    return sorted;
 }
 
 // Q0 merge (top_pu_borough_by_median_fare) — provided. Median can't be
