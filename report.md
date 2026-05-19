@@ -1,87 +1,99 @@
-# Lab 3 Report: Distributed Joins
-Q0 was not included in the timing table because the empirical validation section asks for Q1-Q4; median is holistic and therefore shuffle must ship raw fares without a combiner, making it much less attractive than broadcast.
+# Lab 3 Report
+
 ## Setup
 
-Experiments were run on CloudLab with 4 workers and 64 shuffle shards. The
-left input was `file:///mnt/taxi/filelist.csv` with 406 HVFHS partitions. Q1
-and Q2 used the taxi zone lookup table from `data/taxi_zone_lookup.csv`. Q3
-used `file:///mnt/taxi/green_csv/filelist_full.csv` with 20 right-side
-partitions, and Q4 used `file:///mnt/taxi/yellow_csv/filelist_full.csv` with
-803 right-side partitions.
+I ran the experiments on CloudLab with 4 workers and 64 shards. The left input
+was `file:///mnt/taxi/filelist.csv`, which had 406 HVFHS partitions.
 
-`node1` was unreachable during the reserved slot, so the run used four workers
-across the reachable nodes: two workers on `node0`, one on `node2`, and one on
-`node3`.
+The right inputs were:
+
+| Query | Right input |
+|---|---|
+| Q1 | `data/taxi_zone_lookup.csv` |
+| Q2 | `data/taxi_zone_lookup.csv` |
+| Q3 | `file:///mnt/taxi/green_csv/filelist_full.csv` |
+| Q4 | `file:///mnt/taxi/yellow_csv/filelist_full.csv` |
+
+`node1` was not reachable during my slot, so I used two workers on `node0`, one
+worker on `node2`, and one worker on `node3`.
+
+I did not include Q0 in the timing table because the required timing comparison
+is for Q1-Q4. Q0 uses median fare, so shuffle cannot combine rows early and has
+to send many raw fare values.
 
 ## Cost Model
 
-Let `N` be the left input size, `M` the right input size, `P` the number of
-workers, and `B` the per-worker network bandwidth. Local scan and hash costs are
-linear in the amount of data read.
+I use:
 
-For broadcast hash join, every worker scans about `N/P` left data and receives a
-full copy of the right side. The expected cost is roughly:
+| Symbol | Meaning |
+|---|---|
+| `N` | size of the left side |
+| `M` | size of the right side |
+| `P` | number of workers |
+| `B` | network bandwidth per worker |
 
-```text
-T_broadcast ~= scan(N/P) + hash/probe(N/P) + network(M * P / B)
-```
-
-For shuffle hash join, both inputs are hash-partitioned and exchanged. Each
-worker scans its local share, writes shard partials, pulls its assigned shards,
-and then builds/probes those shard-local hash tables:
+For broadcast join, every worker gets a full copy of the right side and scans
+its part of the left side:
 
 ```text
-T_shuffle ~= scan((N + M)/P) + hash(N + M)/P + network((N + M) / B) + merge
+T_broadcast ~= scan(N/P) + join(N/P) + network(M * P / B)
 ```
 
-The crossover is mainly controlled by `M`. When the right side is tiny,
-broadcast avoids repartitioning both relations and wins. As `M` grows,
-broadcast pays `M * P`, while shuffle pays closer to moving each side once, so
-shuffle becomes preferable.
+For shuffle join, both sides are partitioned by the join key. The workers then
+exchange the partitions and join their assigned shards:
+
+```text
+T_shuffle ~= scan((N + M)/P) + partition((N + M)/P) + network((N + M)/B) + join
+```
+
+So broadcast should be good when `M` is small. If `M` gets large, sending the
+right side to every worker becomes expensive, and shuffle should be better.
 
 ## Results
 
-| Query | Right side | Strategy | Total time |
-|---|---|---:|---:|
-| Q1: pickup borough trip count | taxi zone lookup | broadcast | 6943.96 ms |
-| Q1: pickup borough trip count | taxi zone lookup | shuffle | 3197.66 ms |
-| Q2: dropoff zone fare sum | taxi zone lookup | broadcast | 4270.45 ms |
-| Q2: dropoff zone fare sum | taxi zone lookup | shuffle | 4491.47 ms |
-| Q3: green corridor-day filter | green trip buckets | broadcast | 10124.7 ms |
-| Q3: green corridor-day filter | green trip buckets | shuffle | 5159.01 ms |
-| Q4: yellow corridor-day filter | yellow trip buckets | broadcast | 71048.7 ms |
-| Q4: yellow corridor-day filter | yellow trip buckets | shuffle | 29583.6 ms |
+| Query | Strategy | Total time |
+|---|---:|---:|
+| Q1 pickup borough count | broadcast | 6943.96 ms |
+| Q1 pickup borough count | shuffle | 3197.66 ms |
+| Q2 dropoff zone fare | broadcast | 4270.45 ms |
+| Q2 dropoff zone fare | shuffle | 4491.47 ms |
+| Q3 green corridor filter | broadcast | 10124.7 ms |
+| Q3 green corridor filter | shuffle | 5159.01 ms |
+| Q4 yellow corridor filter | broadcast | 71048.7 ms |
+| Q4 yellow corridor filter | shuffle | 29583.6 ms |
 
-Shuffle phase breakdowns:
+Shuffle phase times:
 
-| Query | Phase 1: partition | Phase 2: build/probe/aggregate |
+| Query | Phase 1 partition | Phase 2 join |
 |---|---:|---:|
 | Q1 shuffle | 3153.12 ms | 44.539 ms |
 | Q2 shuffle | 4446.2 ms | 45.2731 ms |
 | Q3 shuffle | 4590.47 ms | 568.537 ms |
 | Q4 shuffle | 27642.1 ms | 1941.46 ms |
 
-## Discussion
+## What I Saw
 
-The small-zone-table queries show that constant factors matter. Q2 is close to
-the model expectation: broadcast and shuffle are similar, with broadcast
-slightly faster because the right side is only about 12 KB. Q1 unexpectedly
-favored shuffle in this run, likely because the broadcast run was affected by
-startup, scheduling, and the non-ideal node layout with two workers sharing
-`node0`.
+For Q2 the result matches the idea from the model. The right side is tiny, so
+broadcast and shuffle are close, and broadcast is a little faster.
 
-For Q3 and Q4, shuffle clearly wins. Broadcasting the right-side corridor map is
-more expensive as the right relation grows, especially for Q4 where the yellow
-right side has 803 partitions. Shuffle spends most of its time in phase 1, where
-both relations are scanned and partitioned, while phase 2 is smaller because
-each worker only joins its assigned shard range.
+Q1 was different: shuffle was faster than broadcast in my run. I think this is
+probably because the setup was not ideal, since two workers were sharing
+`node0`, and there can also be startup and scheduling noise.
+
+For Q3 and Q4, shuffle was clearly faster. This makes sense because the right
+side is much bigger than the zone table. Broadcasting it to every worker costs a
+lot more, especially for Q4 with the yellow taxi data.
+
+In the shuffle runs, most of the time was spent in phase 1. This is where the
+data is read and partitioned. Phase 2 was smaller because each worker only joins
+the shards assigned to it.
 
 ## Heuristic
 
-Choose broadcast when the right side is small enough that `M * P` is much less
-than the cost of repartitioning both inputs, especially for lookup-table joins
-like the taxi zone metadata. Choose shuffle when the right side is medium or
-large, or when `M * P` approaches the size of the left input. In this workload,
-the heuristic would pick broadcast for Q1/Q2 and shuffle for Q3/Q4, with Q2 near
-the crossover and Q1 showing that implementation overhead and cluster placement
-can still move measured runtimes.
+use broadcast when the right side is very small, for example the
+taxi zone lookup table in Q1 and Q2. Use shuffle when the right side is medium
+or large, like the green and yellow taxi inputs in Q3 and Q4.
+
+Using this rule, I would choose broadcast for Q1 and Q2, and shuffle for Q3 and
+Q4. The measured results mostly agree, except Q1 where shuffle was faster in my
+CloudLab run.
